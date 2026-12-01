@@ -4,9 +4,9 @@ The MemNet tests depend only on message order, except where a test waits
 NOTHING_WAIT seconds to see that nothing arrives or exercises delays. The
 UDP and TCP tests use loopback and skip IPv6 when the host has none; the
 TCP connect timeout is a SYN to TEST-NET-1 (192.0.2.1), skipped when the
-host has no route there. A TCP listening socket cannot be closed or bound
-to port 0, so every TCP test listens on a port of its own range from
-TCP_PORTS on (testutil.ListenTcp).
+host has no route there. The TCP transport does not support port 0, so
+every TCP test listens on a port of its own range from TCP_PORTS on
+(testutil.ListenTcp).
 """
 
 import net
@@ -1849,7 +1849,7 @@ actor _test_tcp_server_idle_timeout(t: testing.EnvT):
 
 
 actor _test_tcp_server_close(t: testing.EnvT):
-    """close() of the server closes its sessions and every later connection at once; nothing more arrives"""
+    """close() stops listening and closes its sessions; nothing more arrives"""
     first = _seq(4, 0, 51)
     second = _seq(4, 0, 52)
     var sent_again = False
@@ -1862,8 +1862,7 @@ actor _test_tcp_server_close(t: testing.EnvT):
         def check() -> None:
             testing.assertEqual(saw, [(first, 1)])
             testing.assertEqual(got, [first])
-            # the connection opened after close() is closed at once; whether the client can tell
-            # depends on whether its message arrived before the close
+            # The established connection closes first; a later connection can be refused.
             testing.assertTrue(len(errors) >= 1, "no error")
             testing.assertEqual(errors[0], ("TCP connection to 127.0.0.1:%d closed by the peer" % p, False))
         pair.finish(outcome(check))
@@ -2226,3 +2225,39 @@ actor _test_tcp_close_idempotent(t: testing.EnvT):
 
     def __startup__():
         t.timeout(SOCKET_WATCHDOG + 2.0)
+
+
+actor _test_tcp_listener_rebind(t: testing.EnvT):
+    """Closing a server releases its listening port, including repeated invocations."""
+    cap = net.TCPListenCap(net.TCPCap(net.NetCap(t.env.cap)))
+    var port = 0
+    var attempts = 0
+
+    def retry() -> None:
+        transport.tcp_server_transport(cap, "127.0.0.1", port, rebound, t.log_handler)
+
+    def rebound(s: ServerTransport, error: ?str) -> None:
+        s.close()
+        if error is not None:
+            if "address already in use" in error and attempts < 20:
+                # close() is asynchronous; allow the listener's worker to finish.
+                attempts += 1
+                after now 0.01: retry()
+            else:
+                t.failure(AssertionError("listening port was not released: " + error))
+        else:
+            t.success()
+
+    def listening(s: ServerTransport, error: ?str) -> None:
+        if error is not None:
+            s.close()
+            t.failure(AssertionError("initial listen: " + error))
+            return
+        port = s.local_port()
+        s.close()
+        retry()
+
+    def __startup__():
+        t.timeout(SOCKET_WATCHDOG + 2.0)
+        # Above the existing transport/loopback ranges and below ephemeral ports.
+        ListenTcp(cap, "127.0.0.1", 27000, TCP_RANGE, listening, t.log_handler)

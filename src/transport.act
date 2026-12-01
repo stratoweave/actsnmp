@@ -1054,9 +1054,8 @@ def tcp_server_transport(cap: net.TCPListenCap, address: str, port: int,
     traffic longest, which is closed with a warning (either side may close
     a connection at any time, RFC 3430 section 2.3).
 
-    The listening socket cannot be closed: close() stops serving, so it
-    closes every session and, from then on, every new connection at once,
-    while the port stays bound until the process exits. Errors after
+    close() stops listening and closes every session. The underlying
+    listener releases its port asynchronously on its worker. Errors after
     listening (an accept or a write that failed) are logged to log_handler
     as warnings.
 
@@ -1135,6 +1134,10 @@ actor _TcpServer(cap: net.TCPListenCap, address: str, port: int,
             return
         _closed = True
         _inbox.clear()
+        listener = _listener
+        _listener = None
+        if listener is not None:
+            listener.close()
         for sid in list(_sessions.keys()):
             _end(sid)
 
@@ -1301,6 +1304,11 @@ class Datagram(object):
         self.dst_address = dst_address
         self.dst_port = dst_port
 
+extension Datagram(Show):
+    def __str__(self) -> str:
+        base: value = self
+        return str(base)
+
     def __repr__(self) -> str:
         route = _peer_text(self.src_address, self.src_port) + " -> " + _peer_text(self.dst_address, self.dst_port)
         return "Datagram(" + route + ", " + self.data.hex() + ")"
@@ -1342,6 +1350,11 @@ class NetStats(object):
         self.duplicated = duplicated
         self.reordered = reordered
         self.delayed = delayed
+
+extension NetStats(Show):
+    def __str__(self) -> str:
+        base: value = self
+        return str(base)
 
     def __repr__(self) -> str:
         counts = [("sent", self.sent), ("delivered", self.delivered), ("unroutable", self.unroutable),

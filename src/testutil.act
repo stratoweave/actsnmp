@@ -118,12 +118,10 @@ actor ListenTcp(cap: net.TCPListenCap, address: str, first_port: int, count: int
                 max_connections: int=256, idle_timeout: float=300.0):
     """transport.tcp_server_transport() on the first free port of first_port .. first_port + count - 1
 
-    A listening TCP socket stays bound until the process exits, and a test
-    can run several times in one process, so each run listens on the next
-    port of the test's own range; a port that anything else uses is skipped
-    as well. on_ready gets the last error when no port of the range is
-    free. Give every test its own range, apart from the other tests' and
-    from the ephemeral ports.
+    Binding can race with an asynchronous close or another process, so
+    try the first free port of the test's own range. on_ready gets the last
+    error when none is free. Give every test its own range, apart from the
+    other tests' and from the ephemeral ports.
     """
     var _port = first_port
 
