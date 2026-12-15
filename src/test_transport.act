@@ -2113,7 +2113,6 @@ actor _test_tcp_server_failures(t: testing.EnvT):
     """Port 0, a port outside 1..65535, a host name and a port in use: on_ready reports an error with an unusable transport"""
     tcap = net.TCPCap(net.NetCap(t.env.cap))
     lcap = net.TCPListenCap(tcap)
-    busy = _tcp_port_range(7)
     var done = False
     var log: list[str] = []
     var ports: list[int] = []
@@ -2140,8 +2139,9 @@ actor _test_tcp_server_failures(t: testing.EnvT):
         elif n == 2:
             transport.tcp_server_transport(lcap, "localhost", TCP_CLOSED_PORT, listen_failed, t.log_handler)
         elif n == 3:
-            # Bound by this listener, or by the same test's run before in this process
-            transport.tcp_server_transport(lcap, "127.0.0.1", busy, first_listening, t.log_handler)
+            # A port this run holds until it finishes: the listener of a run before it may still
+            # be closing, and its port can come free at any moment
+            ListenTcp(lcap, "127.0.0.1", _tcp_port_range(7), TCP_RANGE, first_listening, t.log_handler)
         else:
             def check() -> None:
                 testing.assertEqual(log[0], "TCP listen on 127.0.0.1:0 failed: port 0 is not supported: the port "
@@ -2155,12 +2155,10 @@ actor _test_tcp_server_failures(t: testing.EnvT):
 
     def first_listening(s: ServerTransport, error: ?str) -> None:
         if error is not None:
-            if "address already in use" not in error:
-                finish(AssertionError("listen: " + error))
-                return
-        else:
-            first = s
-        transport.tcp_server_transport(lcap, "127.0.0.1", busy, listen_failed, t.log_handler)
+            finish(AssertionError("listen: " + error))
+            return
+        first = s
+        transport.tcp_server_transport(lcap, "127.0.0.1", s.local_port(), listen_failed, t.log_handler)
 
     def timed_out() -> None:
         finish(AssertionError("timed out; log: " + str(log)))
