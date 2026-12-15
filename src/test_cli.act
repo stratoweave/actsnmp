@@ -605,16 +605,21 @@ actor _test_notifications(t: testing.AsyncT):
         failures = _failures
         text = _text
         if failures is not None and text is not None:
-            got = text
-            # the last block (sysUpTime from the Client's clock) only needs its header and END
-            last = got.rfind("NOTIFICATION v2c TRAP2 community=\"public\" uptime=")
-            tail = got[last:] if last >= 0 else ""
-            got = got[:last] if last >= 0 else got
+            # Every step sends from a client endpoint of its own, and MemNet, like UDP, keeps the
+            # order of one sender's datagrams only: compare the blocks in any order. The last step's
+            # block (sysUpTime from the Client's clock) only needs its header.
+            got: list[str] = []
+            clocked = 0
+            for b in text.split("END\n"):
+                if (b.startswith("NOTIFICATION v2c TRAP2 community=\"public\" uptime=")
+                    and b.endswith(" trapoid=.1.3.6.1.6.3.1.1.5.1\n")):
+                    clocked += 1
+                elif b != "":
+                    got.append(b)
+            want = [b for b in EXPECTED_BLOCKS.split("END\n") if b != ""]
             f = list(failures)
-            if got != EXPECTED_BLOCKS:
-                f.append("trapd output differs:\n" + got)
-            if not (tail.endswith(" trapoid=.1.3.6.1.6.3.1.1.5.1\nEND\n")):
-                f.append("last block: " + repr(tail))
+            if sorted(got) != sorted(want) or clocked != 1:
+                f.append("trapd output differs:\n" + text)
             finish(t, f)
 
     def steps_finished(failures: list[str]) -> None:
