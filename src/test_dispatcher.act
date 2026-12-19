@@ -1,7 +1,10 @@
 """Tests for dispatcher
 
 The actor tests put the Dispatcher on MemNet with a real Agent and
-NotificationReceiver behind it, so they are deterministic. The env tests
+NotificationReceiver behind it, so they are deterministic. A test binds
+the address of every agent, scripted ones too, before it sends: MemNet
+drops a datagram for an address that nothing is bound to, and an agent's
+__startup__ may run after the test has sent its requests. The env tests
 use real UDP: dual stack, a chosen source address, and a fleet of 2000
 Clients of 20 agents over one socket, timed against a socket per Client
 (see the log with --show-log).
@@ -822,26 +825,24 @@ actor _test_late_answer_after_detach(t: testing.AsyncT):
 
 
 
-actor _Relay(mn: MemNet, front: str, behind: str):
-    """A multi-homed agent: requests to front:161 are answered from behind:161 (forwarded with their source)"""
+actor _Relay(mn: MemNet, front: ServerTransport, behind: str):
+    """A multi-homed agent: requests to front are answered from behind:161 (forwarded with their source)"""
 
     def received(data: bytes, src_address: str, src_port: int) -> None:
         mn.send(data, src_address, src_port, behind, 161)
 
     def __startup__():
-        srv = mn.server(front, 161)
-
-        srv.set_receiver(received)
+        front.set_receiver(received)
 
 
 
 actor _MultiHomed(t: testing.AsyncT, strict: bool):
     """SNMPv2c and SNMPv3 (with discovery) against an agent that answers from another address"""
     mn = MemNet()
-    relay = _Relay(mn, AGENT, OTHER)
     o = Options(timeout=0.3, retries=1)
 
     def __startup__():
+        relay = _Relay(mn, mn.server(AGENT, 161), OTHER)
         a = Agent(mn.server(OTHER, 161), make_view(), agent_config([sha_aes()]), None)
 
         d = mem_dispatcher(mn, t.log_handler, strict_source=strict)
@@ -932,8 +933,8 @@ actor _test_loose_ambiguous(t: testing.AsyncT):
 # Address forms #####################################################################################
 
 
-actor _Echo(mn: MemNet, bind: str, reply_from: str):
-    """A scripted agent on bind:161 that answers every SNMPv2c request with sysDescr.0 = "echo", sent as if
+actor _Echo(mn: MemNet, srv: ServerTransport, reply_from: str):
+    """A scripted agent on srv that answers every SNMPv2c request with sysDescr.0 = "echo", sent as if
     from reply_from:161 (another text form of its address)"""
 
     def received(data: bytes, src_address: str, src_port: int) -> None:
@@ -946,8 +947,6 @@ actor _Echo(mn: MemNet, bind: str, reply_from: str):
                 mn.send(out, reply_from, 161, src_address, src_port)
 
     def __startup__():
-        srv = mn.server(bind, 161)
-
         srv.set_receiver(received)
 
 
@@ -956,8 +955,8 @@ actor _test_address_forms(t: testing.AsyncT):
     """IPv4-mapped and IPv6 addresses in any text form, attached and as answer sources, route to their Client"""
     def __startup__():
         mn = MemNet()
-        m4 = _Echo(mn, "10.0.0.3", "::ffff:10.0.0.3")
-        m6 = _Echo(mn, "2001:db8::3", "2001:0DB8:0:0::0:3")
+        m4 = _Echo(mn, mn.server("10.0.0.3", 161), "::ffff:10.0.0.3")
+        m6 = _Echo(mn, mn.server("2001:db8::3", 161), "2001:0DB8:0:0::0:3")
 
         t.timeout(20.0)
 
@@ -1259,13 +1258,11 @@ proc def first_request_id(hist: list[transport.Datagram], oid: Oid) -> int:
     return -1
 
 
-actor _SlowAgent(mn: MemNet, slow: Oid, delay: float):
-    """A scripted SNMPv2c agent on AGENT:161: answers every GET at once with Integer(7) for its first OID, and a
+actor _SlowAgent(srv: ServerTransport, slow: Oid, delay: float):
+    """A scripted SNMPv2c agent on srv: answers every GET at once with Integer(7) for its first OID, and a
     GET of slow after delay seconds"""
 
     def __startup__():
-        srv = mn.server(AGENT, 161)
-
         def _reply_due(out: bytes, address: str, port: int) -> None:
             srv.send_to(out, address, port)
 
@@ -1291,7 +1288,6 @@ actor _test_slow_answer_on_shared_peer(t: testing.AsyncT):
     records make room, never the record of a request that is still waited for)"""
     mn = MemNet()
     slow = e([99, 0])
-    ag = _SlowAgent(mn, slow, 1.0)
     rec = Recorder()
     var quick_ok = 0
     var quick_done = 0
@@ -1301,6 +1297,7 @@ actor _test_slow_answer_on_shared_peer(t: testing.AsyncT):
     def __startup__():
         t.timeout(60.0)
 
+        ag = _SlowAgent(mn.server(AGENT, 161), slow, 1.0)
         d = mem_dispatcher(mn, t.log_handler)
         a = client_via(d, AGENT, Community("public"), Options(timeout=3.0, retries=0, max_in_flight=8))
         other = d.attach(AGENT, 161)
@@ -1746,7 +1743,7 @@ actor _test_strict_per_attach(t: testing.AsyncT):
     sources, even with the right community and id (only the loose transports' requests are candidates)"""
     def __startup__():
         mn = MemNet()
-        relay = _Relay(mn, AGENT, OTHER)
+        relay = _Relay(mn, mn.server(AGENT, 161), OTHER)
         o = Options(timeout=0.3, retries=1)
 
         t.timeout(30.0)
