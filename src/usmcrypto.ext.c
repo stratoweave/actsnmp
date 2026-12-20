@@ -22,8 +22,14 @@
 //   * Small fixed-size results (digests, keys) are computed into a local
 //     buffer and returned through bytes_from_buf(), which copies them into
 //     GC-managed storage, so the local copy can be wiped. Results as long as
-//     the input (ciphertext, plaintext, random bytes) are written to a
-//     GC-managed buffer before constructing the returned bytes object.
+//     the input (ciphertext, plaintext, random bytes) are written into a
+//     value from actBytesUnfilled(), allocated before any input is read.
+//   * Keys and IVs of a fixed length are copied to local buffers with
+//     actBytesCopyTo(). Other arguments are read in one run with
+//     actBytesRead(), which copies a node to malloc memory, or in their runs
+//     with the chunk cursor. A call holds at most one such copy, so that no
+//     other copy can fail while it is held, and wipes and frees it with
+//     free_input() before it raises.
 //     Do not keep pointers to Acton objects in C state, and do not keep
 //     C state between calls: the runtime runs actors on many threads.
 //   * Wipe local buffers that held key material, keystream or results
@@ -33,6 +39,7 @@
 //     wipes the contexts used by mbedtls_md() and mbedtls_md_hmac().
 
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <errno.h>
 #include <unistd.h>
@@ -47,9 +54,6 @@
 void snmpQ_usmcryptoQ___ext_init__() {}
 
 // --- helpers ------------------------------------------------------------------
-
-static struct B_MemoryError alloc_failed_error =
-    STATIC_EXCEPTION(B_MemoryError, "usmcrypto: out of memory");
 
 static void raise_value_error(B_str msg) {
     RAISE(B_ValueError, msg);
@@ -71,12 +75,13 @@ static B_bytes bytes_from_buf(const unsigned char *buf, size_t len) {
     return actBytesFromCStringLengthCopy((const char *)buf, (int64_t)len);
 }
 
-// Allocate a pointer-free result buffer. Keep it valid even when n is zero.
-static unsigned char *alloc_output(int64_t n) {
-    unsigned char *p = acton_malloc_atomic(n > 0 ? (size_t)n : 1);
-    if (p == NULL)
-        RAISE_EXC(&alloc_failed_error);
-    return p;
+// Wipe and free the malloc'd copy of a node that actBytesRead() made, which
+// may hold key material or plaintext. NULL, for a flat value, does nothing.
+static void free_input(unsigned char *copy, int64_t len) {
+    if (copy == NULL)
+        return;
+    mbedtls_platform_zeroize(copy, (size_t)len);
+    free(copy);
 }
 
 // HASH_* id (usmcrypto.act) -> mbedtls digest type, MBEDTLS_MD_NONE if unknown.
@@ -112,34 +117,41 @@ static B_bytes des_cbc(const char *fn, int64_t key_len, int mode, B_bytes key, B
         raise_value_error($FORMAT("usmcrypto: %s: data length must be a multiple of 8, got %lld",
                                   fn, (long long)data->nbytes));
     size_t len = (size_t)data->nbytes;
-    unsigned char *out = alloc_output(data->nbytes);
+    B_bytes res = actBytesUnfilled(data->nbytes);
+    unsigned char *out = res->bytes;
+    unsigned char *copy = NULL;
+    const unsigned char *in = actBytesRead(data, &copy);
     // mbedtls advances the IV in place; never let it write to the caller's bytes
+    unsigned char keybuf[24];
     unsigned char ivbuf[8];
-    memcpy(ivbuf, iv->str, sizeof(ivbuf));
+    actBytesCopyTo(keybuf, key);
+    actBytesCopyTo(ivbuf, iv);
     int rc;
     if (key_len == 24) {
         mbedtls_des3_context ctx;
         mbedtls_des3_init(&ctx);
-        rc = mode == MBEDTLS_DES_ENCRYPT ? mbedtls_des3_set3key_enc(&ctx, key->str)
-                                         : mbedtls_des3_set3key_dec(&ctx, key->str);
+        rc = mode == MBEDTLS_DES_ENCRYPT ? mbedtls_des3_set3key_enc(&ctx, keybuf)
+                                         : mbedtls_des3_set3key_dec(&ctx, keybuf);
         if (rc == 0)
-            rc = mbedtls_des3_crypt_cbc(&ctx, mode, len, ivbuf, data->str, out);
+            rc = mbedtls_des3_crypt_cbc(&ctx, mode, len, ivbuf, in, out);
         mbedtls_des3_free(&ctx);
     } else {
         mbedtls_des_context ctx;
         mbedtls_des_init(&ctx);
-        rc = mode == MBEDTLS_DES_ENCRYPT ? mbedtls_des_setkey_enc(&ctx, key->str)
-                                         : mbedtls_des_setkey_dec(&ctx, key->str);
+        rc = mode == MBEDTLS_DES_ENCRYPT ? mbedtls_des_setkey_enc(&ctx, keybuf)
+                                         : mbedtls_des_setkey_dec(&ctx, keybuf);
         if (rc == 0)
-            rc = mbedtls_des_crypt_cbc(&ctx, mode, len, ivbuf, data->str, out);
+            rc = mbedtls_des_crypt_cbc(&ctx, mode, len, ivbuf, in, out);
         mbedtls_des_free(&ctx);
     }
+    mbedtls_platform_zeroize(keybuf, sizeof(keybuf));
     mbedtls_platform_zeroize(ivbuf, sizeof(ivbuf));
+    free_input(copy, data->nbytes);
     if (rc != 0) {
         mbedtls_platform_zeroize(out, len);
         raise_mbedtls_error(fn, rc);
     }
-    return actBytesFromCStringLength((char *)out, data->nbytes);
+    return res;
 }
 
 // AES-CFB128 with a 16, 24 or 32 byte key; any data length.
@@ -150,26 +162,33 @@ static B_bytes aes_cfb128(const char *fn, int mode, B_bytes key, B_bytes iv, B_b
                                   fn, (long long)key->nbytes));
     require_len(fn, "iv", iv, 16);
     size_t len = (size_t)data->nbytes;
-    unsigned char *out = alloc_output(data->nbytes);
+    B_bytes res = actBytesUnfilled(data->nbytes);
+    unsigned char *out = res->bytes;
+    unsigned char *copy = NULL;
+    const unsigned char *in = actBytesRead(data, &copy);
     // mbedtls advances the IV in place (after a partial last block it holds
     // unused keystream), so work on a local copy and wipe it afterwards
+    unsigned char keybuf[32];
     unsigned char ivbuf[16];
-    memcpy(ivbuf, iv->str, sizeof(ivbuf));
+    actBytesCopyTo(keybuf, key);
+    actBytesCopyTo(ivbuf, iv);
     size_t iv_off = 0;
     mbedtls_aes_context ctx;
     mbedtls_aes_init(&ctx);
     // CFB runs the block cipher forward in both directions, so decryption
     // uses the encryption key schedule too
-    int rc = mbedtls_aes_setkey_enc(&ctx, key->str, (unsigned int)key->nbytes * 8);
+    int rc = mbedtls_aes_setkey_enc(&ctx, keybuf, (unsigned int)key->nbytes * 8);
     if (rc == 0)
-        rc = mbedtls_aes_crypt_cfb128(&ctx, mode, len, &iv_off, ivbuf, data->str, out);
+        rc = mbedtls_aes_crypt_cfb128(&ctx, mode, len, &iv_off, ivbuf, in, out);
     mbedtls_aes_free(&ctx);
+    mbedtls_platform_zeroize(keybuf, sizeof(keybuf));
     mbedtls_platform_zeroize(ivbuf, sizeof(ivbuf));
+    free_input(copy, data->nbytes);
     if (rc != 0) {
         mbedtls_platform_zeroize(out, len);
         raise_mbedtls_error(fn, rc);
     }
-    return actBytesFromCStringLength((char *)out, data->nbytes);
+    return res;
 }
 
 // --- exported functions -------------------------------------------------------
@@ -177,7 +196,10 @@ static B_bytes aes_cfb128(const char *fn, int mode, B_bytes key, B_bytes iv, B_b
 B_bytes snmpQ_usmcryptoQ_hash (int64_t alg, B_bytes data) {
     const mbedtls_md_info_t *info = md_info_for(alg);
     unsigned char out[MBEDTLS_MD_MAX_SIZE];
-    int rc = mbedtls_md(info, data->str, (size_t)data->nbytes, out);
+    unsigned char *copy = NULL;
+    const unsigned char *in = actBytesRead(data, &copy);
+    int rc = mbedtls_md(info, in, (size_t)data->nbytes, out);
+    free_input(copy, data->nbytes);
     if (rc != 0)
         raise_mbedtls_error("mbedtls_md", rc);
     // digests are used as key material in USM key derivation
@@ -189,7 +211,25 @@ B_bytes snmpQ_usmcryptoQ_hash (int64_t alg, B_bytes data) {
 B_bytes snmpQ_usmcryptoQ_hmac (int64_t alg, B_bytes key, B_bytes data) {
     const mbedtls_md_info_t *info = md_info_for(alg);
     unsigned char out[MBEDTLS_MD_MAX_SIZE];
-    int rc = mbedtls_md_hmac(info, key->str, (size_t)key->nbytes, data->str, (size_t)data->nbytes, out);
+    // The key is read in one run and the data in its runs, so that at most
+    // one copy is held
+    unsigned char *copy = NULL;
+    const unsigned char *k = actBytesRead(key, &copy);
+    mbedtls_md_context_t ctx;
+    mbedtls_md_init(&ctx);
+    int rc = mbedtls_md_setup(&ctx, info, 1);
+    if (rc == 0)
+        rc = mbedtls_md_hmac_starts(&ctx, k, (size_t)key->nbytes);
+    act_chunks it;
+    actBytesChunks(&it, data);
+    const unsigned char *p;
+    int64_t n;
+    while (rc == 0 && actChunkNext(&it, &p, &n))
+        rc = mbedtls_md_hmac_update(&ctx, p, (size_t)n);
+    if (rc == 0)
+        rc = mbedtls_md_hmac_finish(&ctx, out);
+    mbedtls_md_free(&ctx);
+    free_input(copy, key->nbytes);
     if (rc != 0)
         raise_mbedtls_error("mbedtls_md_hmac", rc);
     B_bytes res = bytes_from_buf(out, mbedtls_md_get_size(info));
@@ -214,15 +254,18 @@ B_bytes snmpQ_usmcryptoQ_password_to_key (int64_t alg, B_bytes password) {
     // exactly. A short password is doubled up to at least P2K_CHUNK bytes
     // (at most 2 * P2K_CHUNK - 2); a long one is used in place.
     unsigned char rep[2 * P2K_CHUNK];
-    const unsigned char *src = password->str;
+    unsigned char *copy = NULL;
+    const unsigned char *src;
     size_t srclen = plen;
     if (plen < P2K_CHUNK) {
-        memcpy(rep, password->str, plen);
+        actBytesCopyTo(rep, password);
         while (srclen < P2K_CHUNK) {
             memcpy(rep + srclen, rep, srclen);
             srclen *= 2;
         }
         src = rep;
+    } else {
+        src = actBytesRead(password, &copy);
     }
 
     unsigned char out[MBEDTLS_MD_MAX_SIZE];
@@ -241,6 +284,7 @@ B_bytes snmpQ_usmcryptoQ_password_to_key (int64_t alg, B_bytes password) {
     mbedtls_md_free(&ctx);
     if (src == rep)
         mbedtls_platform_zeroize(rep, srclen);
+    free_input(copy, password->nbytes);
     if (rc != 0) {
         mbedtls_platform_zeroize(out, sizeof(out));
         raise_mbedtls_error("password_to_key", rc);
@@ -279,7 +323,29 @@ bool snmpQ_usmcryptoQ_ct_equal (B_bytes a, B_bytes b) {
     // content comparison must not leak where the first difference is
     if (a->nbytes != b->nbytes)
         return false;
-    return mbedtls_ct_memcmp(a->str, b->str, (size_t)a->nbytes) == 0;
+    // The runs of a and b are compared in step, without a copy of either.
+    // Where they split depends on how the values were made, not on their
+    // content.
+    act_chunks ia, ib;
+    actBytesChunks(&ia, a);
+    actBytesChunks(&ib, b);
+    const unsigned char *pa = NULL, *pb = NULL;
+    int64_t na = 0, nb = 0;
+    int diff = 0;
+    for (int64_t left = a->nbytes; left > 0; ) {
+        if (na == 0)
+            actChunkNext(&ia, &pa, &na);
+        if (nb == 0)
+            actChunkNext(&ib, &pb, &nb);
+        int64_t n = na < nb ? na : nb;
+        diff |= mbedtls_ct_memcmp(pa, pb, (size_t)n);
+        pa += n;
+        pb += n;
+        na -= n;
+        nb -= n;
+        left -= n;
+    }
+    return diff == 0;
 }
 
 B_bytes snmpQ_usmcryptoQ_random_bytes (int64_t n) {
@@ -287,7 +353,8 @@ B_bytes snmpQ_usmcryptoQ_random_bytes (int64_t n) {
         raise_value_error($FORMAT("usmcrypto: random_bytes: n must be >= 0, got %lld", (long long)n));
     if (n > MAX_STR_LEN)
         raise_value_error($FORMAT("usmcrypto: random_bytes: n too large: %lld", (long long)n));
-    unsigned char *buf = alloc_output(n);
+    B_bytes res = actBytesUnfilled(n);
+    unsigned char *buf = res->bytes;
     int64_t got = 0;
     while (got < n) {
         // getentropy() returns at most 256 bytes per call
@@ -299,5 +366,5 @@ B_bytes snmpQ_usmcryptoQ_random_bytes (int64_t n) {
         }
         got += (int64_t)chunk;
     }
-    return actBytesFromCStringLength((char *)buf, n);
+    return res;
 }
