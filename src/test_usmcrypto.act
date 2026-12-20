@@ -531,3 +531,30 @@ def _test_random_bytes_bad_n_raises() -> None:
             testing.error(f"random_bytes({n}) did not raise")
         except ValueError:
             pass
+
+# --- values made by concatenation -------------------------------------------
+
+def _test_concatenated_inputs() -> None:
+    # Values over 1 KiB made by concatenation are read in pieces, and give
+    # the results of their flat copies
+    data = pseudo_random(1500, 31) + pseudo_random(1500, 32)
+    flat = bytes(data)
+    for alg in all_algs():
+        testing.assertEqual(usmcrypto.hash(alg, data).hex(), usmcrypto.hash(alg, flat).hex(), f"hash, alg {alg}")
+        testing.assertEqual(usmcrypto.hmac(alg, data, data).hex(), usmcrypto.hmac(alg, flat, flat).hex(), f"hmac, alg {alg}")
+    testing.assertEqual(usmcrypto.password_to_key(usmcrypto.HASH_SHA1, data).hex(),
+                        usmcrypto.password_to_key(usmcrypto.HASH_SHA1, flat).hex())
+    key = pseudo_random(32, 33)
+    iv8 = pseudo_random(8, 34)
+    iv16 = pseudo_random(16, 35)
+    testing.assertEqual(usmcrypto.des_cbc_encrypt(key[:8], iv8, data).hex(),
+                        usmcrypto.des_cbc_encrypt(key[:8], iv8, flat).hex())
+    testing.assertEqual(usmcrypto.des3_cbc_decrypt(key[:24], iv8, data).hex(),
+                        usmcrypto.des3_cbc_decrypt(key[:24], iv8, flat).hex())
+    testing.assertEqual(usmcrypto.aes_cfb128_encrypt(key, iv16, data).hex(),
+                        usmcrypto.aes_cfb128_encrypt(key, iv16, flat).hex())
+    # pieces that split at other places
+    testing.assertTrue(usmcrypto.ct_equal(data, flat))
+    testing.assertTrue(usmcrypto.ct_equal(data, flat[:1000] + flat[1000:]))
+    last = bytes([flat[2999] ^ 1])
+    testing.assertFalse(usmcrypto.ct_equal(data, flat[:1000] + flat[1000:2999] + last))
